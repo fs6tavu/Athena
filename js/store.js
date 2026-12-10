@@ -1,0 +1,29 @@
+import { DEFAULT_SETTINGS } from './data.js';
+
+const KEY = 'athena-v1';
+
+function fresh() {
+  return { settings: structuredClone(DEFAULT_SETTINGS), rotation: 0, loads: {}, history: [], current: null };
+}
+
+export function load() {
+  try {
+    const raw = localStorage.getItem(KEY);
+    if (!raw) return fresh();
+    const s = JSON.parse(raw);
+    const base = fresh();
+    s.settings = { ...base.settings, ...s.settings, increments: { ...base.settings.increments, ...(s.settings || {}).increments } };
+    return { ...base, ...s };
+  } catch (e) {
+    return fresh();
+  }
+}
+
+export function save(state) {
+  localStorage.setItem(KEY, JSON.stringify(state));
+}
+
+export function reset() {
+  localStorage.removeItem(KEY);
+  return fresh();
+}

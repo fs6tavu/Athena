@@ -1,0 +1,859 @@
+import { EXERCISES, SESSIONS, PHASES, EQUIP, MUSCLES, VOLUME_GROUPS, SIDE, CARDIO } from './data.js';
+import * as store from './store.js';
+import {
+  planSession, estimate, shrinkToFit, nextSetLoad, nextSessionLoad, approachSets,
+  clampLoad, incFor, targetRir, e1rm, weeklySets, baseRest
+} from './engine.js';
+import { bodySvg } from './body.js';
+import { unlockAudio, tick, done as doneSound } from './audio.js';
+import { lineChart, bindChartTips, volumeBars } from './charts.js';
+
+let S = store.load();
+let view = S.current ? 'workout' : 'home';
+let preview = null;
+let pickSession = null;
+let sheet = null;
+let toast = null;
+let progressEx = null;
+let libDetail = null;
+let wakeLock = null;
+let lastBeep = null;
+
+const app = document.getElementById('app');
+const save = () => store.save(S);
+
+const fmtKg = v => (Math.round(v * 100) / 100).toString().replace('.', ',');
+const mmss = s => {
+  s = Math.max(0, Math.round(s));
+  return Math.floor(s / 60) + ':' + String(s % 60).padStart(2, '0');
+};
+const mins = s => Math.round(s / 60);
+const dateFr = ts => {
+  const t = new Date(ts).toLocaleDateString('fr-FR', { weekday: 'long', day: 'numeric', month: 'long' });
+  return t.charAt(0).toUpperCase() + t.slice(1);
+};
+const ytUrl = q => 'https://www.youtube.com/results?search_query=' + encodeURIComponent(q);
+
+function loadLabel(exId, w) {
+  const ex = EXERCISES[exId];
+  if (ex.bw) return w > 0 ? '+' + fmtKg(w) + ' kg de lest' : 'Poids du corps';
+  if (w == null) return 'À trouver';
+  return fmtKg(w) + ' kg' + (ex.perHand ? ' / haltère' : '');
+}
+
+const SIDE_HINT = {
+  jambe: 'Toutes les reps d’une jambe, puis l’autre jambe.',
+  bras: 'Toutes les reps d’un bras, puis l’autre bras.',
+  cote: 'Compte les reps d’un seul côté.'
+};
+
+function repsHint(exId) {
+  const ex = EXERCISES[exId];
+  if (ex.uni) return SIDE_HINT[ex.uni];
+  if (ex.perHand) return 'Un haltère dans chaque main.';
+  return '';
+}
+
+function sideTag(exId) {
+  const ex = EXERCISES[exId];
+  return ex.uni ? `<p class="perside">${SIDE[ex.uni].toUpperCase()}</p>` : '';
+}
+
+function cardioName() {
+  return (CARDIO[S.settings.cardioType] || CARDIO.elliptique).toLowerCase();
+}
+
+function rirText(r) {
+  if (r <= 0) return 'jusqu’à l’échec (plus aucune rep possible)';
+  if (r === 1) return 'il doit te rester ~1 rep en réserve';
+  return 'il doit te rester ~' + r + ' reps en réserve';
+}
+
+function flash(msg) {
+  toast = msg;
+  render();
+  clearTimeout(flash.t);
+  flash.t = setTimeout(() => { toast = null; render(); }, 3500);
+}
+
+async function keepAwake(on) {
+  try {
+    if (on && 'wakeLock' in navigator && !wakeLock) {
+      wakeLock = await navigator.wakeLock.request('screen');
+      wakeLock.addEventListener('release', () => { wakeLock = null; });
+    } else if (!on && wakeLock) {
+      await wakeLock.release();
+      wakeLock = null;
+    }
+  } catch (e) {
+    wakeLock = null;
+  }
+}
+
+document.addEventListener('visibilitychange', () => {
+  if (document.visibilityState === 'visible' && S.current) keepAwake(true);
+  if (document.visibilityState === 'visible') render();
+});
+
+function nav() {
+  const tabs = [['home', 'Séance', 'M4 12h16M4 6h16M4 18h10'], ['history', 'Historique', 'M12 7v5l3 3M12 3a9 9 0 1 0 0 18 9 9 0 0 0 0-18'], ['progress', 'Progrès', 'M4 19l5-6 4 3 7-9'], ['settings', 'Réglages', 'M12 15a3 3 0 1 0 0-6 3 3 0 0 0 0 6M19 12l2-1-2-4-2 1-2-2V4h-4v2L9 8 7 7l-2 4 2 1v0l-2 1 2 4 2-1 2 2v2h4v-2l2-2 2 1 2-4z']];
+  const cur = view === 'workout' || view === 'preview' ? 'home' : view === 'library' ? 'settings' : view;
+  return `<nav class="tabs">${tabs.map(([v, l, d]) => `<button data-a="nav" data-v="${v}" class="${cur === v ? 'on' : ''}"><svg viewBox="0 0 24 24"><path d="${d}"/></svg><span>${l}</span></button>`).join('')}</nav>`;
+}
+
+function homeView() {
+  const st = S.settings;
+  const idx = pickSession ?? (S.rotation % SESSIONS.length);
+  const sess = SESSIONS[idx];
+  const ph = PHASES[st.phase];
+  const last = S.history[0];
+  const resume = S.current ? `<div class="card accent"><h3>Séance en cours</h3><p>${S.current.name}</p><button class="btn primary" data-a="resume">Reprendre</button></div>` : '';
+  return `
+    <header class="top"><h1 class="brand"><img src="icons/icon-192.png" alt="">ATHÉNA</h1><button class="chip" data-a="nav" data-v="settings">${ph.short}</button></header>
+    ${resume}
+    <section class="card">
+      <p class="label">${pickSession != null ? 'Séance choisie' : 'Prochaine séance'}</p>
+      <h2>Séance ${sess.id} · ${sess.name}</h2>
+      <p class="muted small">Rotation A → B → C → D, sans jours fixes.${last ? ' Dernière : ' + last.sessionId + ', ' + dateFr(last.date).toLowerCase() + '.' : ''}</p>
+      <div class="seg">${SESSIONS.map((s, i) => `<button data-a="pick" data-i="${i}" class="${i === idx ? 'on' : ''}">${s.id}</button>`).join('')}</div>
+    </section>
+    <section class="card">
+      <p class="label">Temps disponible</p>
+      <div class="timepick">
+        <button class="round" data-a="time" data-d="-5">−</button>
+        <div class="big">${st.lastTime}<small> min</small></div>
+        <button class="round" data-a="time" data-d="5">+</button>
+      </div>
+      <div class="chips">${[45, 60, 75, 90, 105].map(m => `<button class="chip ${st.lastTime === m ? 'on' : ''}" data-a="timeset" data-m="${m}">${m}</button>`).join('')}</div>
+    </section>
+    <button class="btn primary big-btn" data-a="prepare">Préparer la séance</button>
+  `;
+}
+
+function planRow(it) {
+  const ex = EXERCISES[it.ex];
+  const l = S.loads[it.ex];
+  const dropped = it.status === 'dropped';
+  return `<li class="${dropped ? 'dropped' : ''}">
+    <div><strong>${ex.name}</strong><span class="muted small">${dropped ? 'retiré pour tenir le temps' : `${it.sets} × ${it.reps[0]}–${it.reps[1]}${ex.uni ? ' ' + SIDE[ex.uni] : ''} · récup ${mmss(it.rest)}`}</span></div>
+    <span class="load">${dropped ? '' : loadLabel(it.ex, l ? l.w : (ex.bw ? 0 : null))}</span>
+  </li>`;
+}
+
+function previewView() {
+  const p = preview;
+  const est = estimate(p.items, true, S.settings);
+  return `
+    <header class="top"><button class="back" data-a="nav" data-v="home">‹</button><h1>Séance ${p.sessionId}</h1><span></span></header>
+    <section class="card">
+      <h2>${p.name}</h2>
+      <p class="muted">Durée estimée : <strong>${mins(est)} min</strong> pour ${p.minutes} min disponibles · ${PHASES[S.settings.phase].label}</p>
+      ${p.notes.length ? `<div class="notes"><p class="label">Ajustements</p><ul>${p.notes.map(n => `<li>${n}</li>`).join('')}</ul></div>` : ''}
+    </section>
+    <section class="card">
+      <p class="label">Échauffement · ${S.settings.warmupCardio} min</p>
+      <p class="small">${S.settings.warmupCardio} min de cardio léger, au choix : elliptique, rameur ou montée de marches.${S.settings.approach ? ' Les séries d’approche sont calculées avant les gros exercices.' : ' Fais la 1re série du 1er exercice un peu plus prudemment.'}</p>
+    </section>
+    <section class="card"><ul class="plan">${p.items.map(planRow).join('')}</ul></section>
+    <button class="btn primary big-btn" data-a="start">Commencer</button>
+  `;
+}
+
+function curItem() {
+  const c = S.current;
+  return c.items.find(i => i.key === c.activeKey);
+}
+
+function nextTodoKey() {
+  const c = S.current;
+  const k = c.order.find(key => {
+    const it = c.items.find(i => i.key === key);
+    return it.status === 'todo' || it.status === 'active';
+  });
+  return k || null;
+}
+
+function curLoadFor(it) {
+  const c = S.current;
+  if (c.curLoad[it.key] !== undefined) return c.curLoad[it.key];
+  const l = S.loads[it.ex];
+  if (l) return l.w;
+  return EXERCISES[it.ex].bw ? 0 : null;
+}
+
+function isCalibrating(it) {
+  return !S.loads[it.ex] && !EXERCISES[it.ex].bw && it.done.length === 0;
+}
+
+function elapsed() {
+  return (Date.now() - S.current.startedAt) / 1000;
+}
+
+function warmupView() {
+  const c = S.current;
+  const w = c.warmup;
+  const cardioRunning = c.rest && c.rest.kind === 'cardio';
+  return `
+    <section class="card">
+      <p class="label">${S.settings.approach ? "Étape 1 · " : ""}Cardio léger</p>
+      <h2>${S.settings.warmupCardio} min de ${cardioName()}</h2>
+      <div class="chips">${Object.entries(CARDIO).map(([k, l]) => `<button class="chip ${S.settings.cardioType === k ? 'on' : ''}" data-a="cardioType" data-v="${k}">${l}</button>`).join('')}</div>
+      <p class="small muted">Rythme modéré : tu dois pouvoir parler. Le but est de faire monter la température du corps, pas de te fatiguer.${S.settings.cardioType === 'rameur' ? ' Au rameur, garde le dos droit et ne tire pas trop fort avec les bras (épaule gauche).' : ''}</p>
+      ${w.cardio ? '<p class="ok">✓ Fait</p>' : cardioRunning ? '<p class="small">Chrono en cours…</p>' : `<div class="row"><button class="btn" data-a="cardio">Lancer le chrono</button><button class="btn ghost" data-a="cardioDone">Déjà fait</button></div>`}
+    </section>
+    ${S.settings.approach ? `<section class="card">
+      <p class="label">Étape 2 · Séries d’approche</p>
+      <p class="small">Elles s’affichent au début de chaque gros exercice, avec les charges calculées.</p>
+    </section>` : ''}
+    <button class="btn primary big-btn" data-a="warmupDone">Échauffement terminé</button>
+  `;
+}
+
+function explainBlock(exId, forceOpen) {
+  const ex = EXERCISES[exId];
+  const known = S.settings.known[exId];
+  if (known && !forceOpen) {
+    return `<button class="link" data-a="explain" data-ex="${exId}">Afficher l’explication</button>`;
+  }
+  return `<div class="explain">
+    ${ex.alias ? `<p class="alias">${ex.alias}</p>` : ''}
+    <ol class="cues">${ex.cues.map(c => `<li>${c}</li>`).join('')}</ol>
+    <div class="bodywrap">${bodySvg(ex.muscles, ex.secondary)}
+      <p class="legend"><span class="sw main"></span>Muscle principal <span class="sw sec"></span>Secondaire</p>
+    </div>
+    <div class="row">
+      <a class="btn ghost" href="${ytUrl(ex.yt)}" target="_blank" rel="noopener">▶ Voir une vidéo</a>
+      <button class="btn ghost" data-a="known" data-ex="${exId}">${known ? 'Masquer à nouveau' : 'Je connais, masquer'}</button>
+    </div>
+  </div>`;
+}
+
+function exerciseView() {
+  const c = S.current;
+  const it = curItem();
+  if (!it) return '';
+  const ex = EXERCISES[it.ex];
+  const w = curLoadFor(it);
+  const setNo = it.done.length + 1;
+  const tr = targetRir(S.settings, it.ex);
+  const lastSet = setNo === it.sets;
+  const calib = isCalibrating(it);
+  const appr = it.done.length === 0 ? approachSets(it, w, S.settings) : [];
+  const inc = incFor(it.ex, S.settings);
+  const tech = it.tech && lastSet && !calib && S.settings.phase !== 'seche' && !ex.bw
+    ? `<div class="tech"><strong>Dernière série en dégressive</strong> : va jusqu’à l’échec, puis baisse à ~${loadLabel(it.ex, clampLoad(it.ex, (w || 0) * 0.75, S.settings))} et continue jusqu’à l’échec, sans repos.</div>` : '';
+  const prev = S.loads[it.ex];
+  return `
+    <section class="card ex">
+      <div class="exhead">
+        <div>
+          <p class="label">${EQUIP[ex.equip]} · ${ex.muscles.map(m => MUSCLES[m]).join(', ')}</p>
+          <h2>${ex.name}</h2>
+        </div>
+        <div class="setcount"><span>${setNo}</span>/${it.sets}<small>série</small></div>
+      </div>
+      <div class="dots">${Array.from({ length: it.sets }, (_, i) => `<i class="${i < it.done.length ? 'd' : i === it.done.length ? 'c' : ''}"></i>`).join('')}</div>
+      <div class="target">
+        <div><p class="label">Objectif</p><p class="tv">${it.reps[0]}–${it.reps[1]} reps</p>${sideTag(it.ex)}${repsHint(it.ex) ? `<p class="small hint">${repsHint(it.ex)}</p>` : ''}<p class="small muted">${rirText(lastSet && tr > 0 && ex.type === 'iso' ? 0 : tr)}</p></div>
+        <div class="loadbox">
+          <p class="label">Charge</p>
+          <div class="loadctl">
+            <button class="round sm" data-a="load" data-d="-1">−</button>
+            <button class="tv loadval" data-a="loadEdit">${loadLabel(it.ex, w)}</button>
+            <button class="round sm" data-a="load" data-d="1">+</button>
+          </div>
+          <p class="small muted">${prev && prev.reps != null ? 'Dernière fois : ' + loadLabel(it.ex, prev.lastW ?? prev.w) + ' × ' + prev.reps : 'Pas : ' + fmtKg(inc) + ' kg'}</p>
+        </div>
+      </div>
+      ${calib ? `<div class="calib"><strong>Calibrage</strong> : on ne connaît pas encore ta charge. Choisis-en une avec laquelle tu ferais ~${it.reps[1]} reps sans forcer. Après la 1re série, l’appli calcule la bonne charge.</div>` : ''}
+      ${appr.length ? `<div class="appr"><p class="label">Séries d’approche · 45 s de repos entre chaque</p><ul>${appr.map((a, i) => `<li><label><input type="checkbox" data-a="appr" data-i="${i}" ${(c.apprDone[it.key] || [])[i] ? 'checked' : ''}><span>${a.w != null ? a.reps + ' reps à ' + loadLabel(it.ex, a.w) : a.txt}</span></label></li>`).join('')}</ul></div>` : ''}
+      ${tech}
+      <button class="btn primary big-btn" data-a="setDone">Série ${setNo} terminée</button>
+      <div class="row three">
+        <button class="btn ghost sm" data-a="later">Machine prise</button>
+        <button class="btn ghost sm" data-a="swap">Remplacer</button>
+        <button class="btn ghost sm" data-a="skip">Passer</button>
+      </div>
+      ${explainBlock(it.ex, c.showExplain === it.ex)}
+    </section>
+  `;
+}
+
+function listBlock() {
+  const c = S.current;
+  const rows = c.order.map(k => c.items.find(i => i.key === k)).map(it => {
+    const ex = EXERCISES[it.ex];
+    const st = it.key === c.activeKey ? 'en cours' : it.status === 'done' ? '✓' : it.status === 'dropped' ? 'retiré' : `${it.sets} séries`;
+    const can = it.status === 'todo' && it.key !== c.activeKey;
+    return `<li class="${it.status}${it.key === c.activeKey ? ' active' : ''}"><button ${can ? `data-a="jump" data-k="${it.key}"` : 'disabled'}><span>${ex.name}</span><em>${st}</em></button></li>`;
+  }).join('');
+  return `<section class="card"><p class="label">Toute la séance</p><ul class="olist">${rows}</ul><p class="small muted">Touche un exercice pour le faire maintenant.</p></section>`;
+}
+
+function workoutView() {
+  const c = S.current;
+  const el = elapsed();
+  const remaining = estimate(c.items, !c.warmup.done, S.settings);
+  const left = c.minutes * 60 - el;
+  const late = remaining > left + 60;
+  const body = !c.warmup.done ? warmupView() : c.activeKey ? exerciseView() + listBlock() : finishView();
+  return `
+    <header class="top wk">
+      <button class="back" data-a="nav" data-v="home">‹</button>
+      <div class="clock"><span id="elapsed">${mmss(el)}</span><small>${c.name}</small></div>
+      <button class="chip" data-a="endEarly">Finir</button>
+    </header>
+    <div class="budget ${late ? 'late' : ''}" id="budget">${budgetText(remaining, left)}</div>
+    ${c.rest ? restOverlay() : ''}
+    ${body}
+  `;
+}
+
+function budgetText(remaining, left) {
+  return `Reste ~${mins(remaining)} min de programme · ${left >= 0 ? mins(left) + ' min disponibles' : 'temps dépassé de ' + mins(-left) + ' min'}`;
+}
+
+function finishView() {
+  const c = S.current;
+  const sets = c.items.reduce((a, i) => a + i.done.length, 0);
+  const progs = c.items.filter(i => i.done.length).map(i => {
+    const n = nextSessionLoad(i, S.settings);
+    const before = i.done[0].w;
+    return { it: i, n, before };
+  });
+  return `
+    <section class="card accent">
+      <h2>Séance terminée 💪</h2>
+      <p>${mins(elapsed())} min · ${sets} séries de travail</p>
+    </section>
+    <section class="card">
+      <p class="label">Prochaine fois</p>
+      <ul class="plan">${progs.map(p => {
+        const up = p.n.w > p.before ? 'up' : p.n.w < p.before ? 'down' : '';
+        return `<li><div><strong>${EXERCISES[p.it.ex].name}</strong><span class="muted small">${p.it.done.map(s => s.reps).join(' · ')} reps</span></div><span class="load ${up}">${loadLabel(p.it.ex, p.n.w)}${up === 'up' ? ' ↑' : up === 'down' ? ' ↓' : ''}</span></li>`;
+      }).join('') || '<li>Aucune série enregistrée.</li>'}</ul>
+    </section>
+    <button class="btn primary big-btn" data-a="finish">Enregistrer et terminer</button>
+  `;
+}
+
+function restOverlay() {
+  const c = S.current;
+  if (!c || !c.rest) return '';
+  const r = c.rest;
+  const left = (r.endAt - Date.now()) / 1000;
+  const over = left <= 0;
+  const frac = over ? 1 : Math.max(0, Math.min(1, left / r.duration));
+  const C = 2 * Math.PI * 88;
+  const title = r.kind === 'cardio' ? 'Cardio' : 'Récupération';
+  return `<div class="minirest ${over ? 'go' : ''}" id="overlay">
+    <div class="mr-main">
+      <span class="mr-ring"><svg viewBox="0 0 200 200"><circle class="track" cx="100" cy="100" r="88"/><circle id="ringFill" class="fill" cx="100" cy="100" r="88" stroke-dasharray="${C}" stroke-dashoffset="${C * (1 - frac)}"/></svg></span>
+      <span class="mr-txt"><b id="ringTxt">${over ? 'GO' : mmss(left)}</b><small>${over ? (r.kind === 'cardio' ? 'Cardio terminé' : 'C’est reparti !') : title}</small>${r.note && !over ? `<small class="mr-note">${r.note}</small>` : ''}</span>
+    </div>
+    ${over ? '' : '<button class="btn ghost sm" data-a="restAdj" data-d="15">+15 s</button>'}
+    <button class="btn primary sm" data-a="restEnd">${over ? 'OK' : 'Passer'}</button>
+  </div>`;
+}
+
+function sheetView() {
+  if (!sheet) return '';
+  if (sheet.type === 'set') {
+    const it = curItem();
+    return `<div class="sheet-bg" data-a="closeSheet"></div><div class="sheet">
+      <p class="label">Série ${it.done.length + 1} · ${loadLabel(it.ex, sheet.w)}</p>
+      <h3>${EXERCISES[it.ex].uni ? 'Combien de reps ' + SIDE[EXERCISES[it.ex].uni] + ' ?' : 'Combien de reps ?'}</h3>${EXERCISES[it.ex].uni ? '<p class="small muted">Si les deux côtés n’en ont pas fait autant, note le chiffre du côté le plus faible.</p>' : ''}
+      <div class="timepick">
+        <button class="round" data-a="reps" data-d="-1">−</button>
+        <div class="big" id="repsVal">${sheet.reps}</div>
+        <button class="round" data-a="reps" data-d="1">+</button>
+      </div>
+      <h3>Il t’en restait combien en réserve ?</h3>
+      <div class="rir">
+        <button data-a="rir" data-v="0"><strong>0</strong><span>Échec, impossible d’en faire 1 de plus</span></button>
+        <button data-a="rir" data-v="1"><strong>1–2</strong><span>Dur, mais encore 1 ou 2</span></button>
+        <button data-a="rir" data-v="3"><strong>3+</strong><span>Trop facile</span></button>
+      </div>
+    </div>`;
+  }
+  if (sheet.type === 'swap') {
+    const it = curItem();
+    const ex = EXERCISES[it.origEx];
+    const opts = [it.origEx, ...ex.alts].filter(id => id !== it.ex);
+    return `<div class="sheet-bg" data-a="closeSheet"></div><div class="sheet">
+      <h3>Remplacer ${EXERCISES[it.ex].name} par…</h3>
+      <ul class="opts">${opts.map(id => `<li><button data-a="swapTo" data-ex="${id}"><strong>${EXERCISES[id].name}</strong><span>${EQUIP[EXERCISES[id].equip]} · ${loadLabel(id, S.loads[id] ? S.loads[id].w : (EXERCISES[id].bw ? 0 : null))}</span></button></li>`).join('') || '<li class="muted">Pas d’équivalent prévu.</li>'}</ul>
+      <button class="btn ghost" data-a="closeSheet">Annuler</button>
+    </div>`;
+  }
+  if (sheet.type === 'loadEdit') {
+    return `<div class="sheet-bg" data-a="closeSheet"></div><div class="sheet">
+      <h3>${sheet.title}</h3>
+      <input id="loadInput" type="number" inputmode="decimal" step="0.5" min="0" value="${sheet.value ?? ''}" placeholder="kg">
+      <p class="small muted">${sheet.hint || ''}</p>
+      <div class="row"><button class="btn ghost" data-a="closeSheet">Annuler</button><button class="btn primary" data-a="loadSave">Valider</button></div>
+    </div>`;
+  }
+  if (sheet.type === 'confirm') {
+    return `<div class="sheet-bg" data-a="closeSheet"></div><div class="sheet">
+      <h3>${sheet.title}</h3><p class="small">${sheet.text}</p>
+      <div class="row"><button class="btn ghost" data-a="closeSheet">Annuler</button><button class="btn primary" data-a="confirmYes">${sheet.yes}</button></div>
+    </div>`;
+  }
+  return '';
+}
+
+function historyView() {
+  if (!S.history.length) return `<header class="top"><h1>Historique</h1></header><section class="card"><p class="muted">Aucune séance enregistrée pour l’instant.</p></section>`;
+  return `<header class="top"><h1>Historique</h1></header>
+    ${S.history.map((h, hi) => `<details class="card hist">
+      <summary><div><strong>Séance ${h.sessionId}</strong><span>${dateFr(h.date)}</span><span class="muted small">${h.name}</span><span class="muted small">${h.minutes} min · ${((n) => n + (n > 1 ? ' séries' : ' série'))(h.exercises.reduce((a, e) => a + e.sets.length, 0))} · ${PHASES[h.phase] ? PHASES[h.phase].short : ''}</span></div></summary>
+      <ul class="plan">${h.exercises.map(e => `<li><div><strong>${EXERCISES[e.ex] ? EXERCISES[e.ex].name : e.ex}</strong><span class="muted small">${e.sets.map(s => (EXERCISES[e.ex] && EXERCISES[e.ex].bw ? (s.w ? '+' + fmtKg(s.w) : 'PDC') : fmtKg(s.w)) + '×' + s.reps).join(' · ')}</span></div></li>`).join('')}</ul>
+      <button class="link danger" data-a="delHist" data-i="${hi}">Supprimer cette séance</button>
+    </details>`).join('')}`;
+}
+
+function progressView() {
+  const done = {};
+  S.history.forEach(h => h.exercises.forEach(e => { done[e.ex] = (done[e.ex] || 0) + 1; }));
+  const ids = Object.keys(done).filter(id => EXERCISES[id]);
+  const since = Date.now() - 7 * 86400000;
+  const counts = weeklySets(S.history, since);
+  const k = S.settings.phase === 'seche' ? 0.7 : 1;
+  const rows = Object.entries(VOLUME_GROUPS).map(([name, g]) => ({
+    name,
+    lo: Math.round(g.lo * k),
+    hi: Math.round(g.hi * k),
+    v: Math.round(g.m.reduce((a, m) => Math.max(a, counts[m] || 0), 0) * 10) / 10
+  }));
+  if (!progressEx || !ids.includes(progressEx)) progressEx = ids[0] || null;
+  let chart = '<p class="muted">Termine une séance pour voir tes courbes.</p>';
+  let table = '';
+  if (progressEx) {
+    const ex = EXERCISES[progressEx];
+    const pts = S.history.slice().reverse().map(h => {
+      const e = h.exercises.find(x => x.ex === progressEx);
+      if (!e || !e.sets.length) return null;
+      const best = e.sets.reduce((a, s) => (e1rm(s.w, s.reps) > e1rm(a.w, a.reps) ? s : a), e.sets[0]);
+      if (ex.bw) {
+        const tot = e.sets.reduce((a, s) => a + s.reps, 0);
+        return { t: h.date, y: tot, label: tot + ' reps au total', best };
+      }
+      return { t: h.date, y: e1rm(best.w, best.reps), label: Math.round(e1rm(best.w, best.reps)) + ' kg (' + fmtKg(best.w) + ' × ' + best.reps + ')', best };
+    }).filter(Boolean);
+    chart = `<p class="small muted">${ex.bw ? 'Total de reps sur toutes les séries.' : 'Force estimée : la charge que tu pourrais soulever une seule fois, calculée à partir de ta meilleure série. Elle monte quand tu progresses en charge ou en reps.'}</p>${lineChart(pts, ex.bw ? 'reps' : 'kg')}`;
+    table = `<details><summary class="small">Voir les données en tableau</summary><table class="tbl"><tr><th>Date</th><th>Meilleure série</th><th>${ex.bw ? 'Reps' : 'Force est.'}</th></tr>${pts.slice().reverse().map(p => `<tr><td>${dateFr(p.t)}</td><td>${fmtKg(p.best.w)} kg × ${p.best.reps}</td><td>${Math.round(p.y)}</td></tr>`).join('')}</table></details>`;
+  }
+  return `<header class="top"><h1>Progrès</h1></header>
+    <section class="card">
+      <p class="label">Progression par exercice</p>
+      ${ids.length ? `<select data-a="progSel">${ids.map(id => `<option value="${id}" ${id === progressEx ? 'selected' : ''}>${EXERCISES[id].name}</option>`).join('')}</select>` : ''}
+      ${chart}${table}
+    </section>
+    <section class="card">
+      <p class="label">Séries par muscle · 7 derniers jours</p>
+      ${volumeBars(rows)}
+    </section>`;
+}
+
+function settingsView() {
+  const st = S.settings;
+  return `<header class="top"><h1>Réglages</h1></header>
+    <section class="card">
+      <p class="label">Phase actuelle</p>
+      <div class="phases">${Object.entries(PHASES).map(([k, p]) => `<button data-a="phase" data-v="${k}" class="${st.phase === k ? 'on' : ''}"><strong>${p.label}</strong><span>${p.desc}</span></button>`).join('')}</div>
+    </section>
+    <section class="card">
+      <p class="label">Séance</p>
+      <div class="setting"><span>Séries d’approche<small class="muted">Séries légères avant les gros exercices</small></span><button class="toggle ${st.approach ? 'on' : ''}" data-a="approachT"><i></i></button></div>
+      <div class="setting"><span>Bip de fin de récup</span><button class="toggle ${st.sound ? 'on' : ''}" data-a="sound"><i></i></button></div>
+      <div class="setting"><span>Cardio préféré</span><div class="seg sm">${Object.entries(CARDIO).map(([k, l]) => `<button data-a="cardioType" data-v="${k}" class="${st.cardioType === k ? 'on' : ''}">${k === 'marches' ? 'Marches' : l}</button>`).join('')}</div></div>
+      <div class="setting"><span>Durée du cardio</span><div class="mini"><button class="round sm" data-a="cardioMin" data-d="-1">−</button><b>${st.warmupCardio} min</b><button class="round sm" data-a="cardioMin" data-d="1">+</button></div></div>
+      <div class="setting"><span>Prochaine séance de la rotation</span><div class="seg sm">${SESSIONS.map((s, i) => `<button data-a="rot" data-i="${i}" class="${S.rotation % SESSIONS.length === i ? 'on' : ''}">${s.id}</button>`).join('')}</div></div>
+    </section>
+    <section class="card">
+      <p class="label">Matériel · écart entre deux charges</p>
+      ${Object.entries(EQUIP).filter(([k]) => k !== 'pdc').map(([k, l]) => `<div class="setting"><span>${l}</span><div class="mini"><button class="round sm" data-a="incr" data-k="${k}" data-d="-1">−</button><b>${fmtKg(st.increments[k])} kg</b><button class="round sm" data-a="incr" data-k="${k}" data-d="1">+</button></div></div>`).join('')}
+      <div class="setting"><span>Haltères les plus lourds</span><div class="mini"><button class="round sm" data-a="maxDb" data-d="-2">−</button><b>${st.maxDumbbell} kg</b><button class="round sm" data-a="maxDb" data-d="2">+</button></div></div>
+    </section>
+    <section class="card">
+      <p class="label">Exercices</p>
+      <button class="btn ghost" data-a="nav" data-v="library">Explications et charges de départ</button>
+    </section>
+    <section class="card">
+      <p class="label">Installer sur l’iPhone</p>
+      <p class="small">Dans Chrome : bouton Partager (le carré avec une flèche, en haut à droite de la barre d’adresse) → « Ajouter à l’écran d’accueil ». Dans Safari : Partager → « Sur l’écran d’accueil ». L’appli s’ouvre alors en plein écran et fonctionne sans réseau. Pense à désactiver le mode silencieux pour entendre le bip.</p>
+    </section>
+    <section class="card">
+      <button class="link danger" data-a="wipe">Effacer toutes mes données</button>
+    </section>`;
+}
+
+function libraryView() {
+  if (libDetail) {
+    const ex = EXERCISES[libDetail];
+    const l = S.loads[libDetail];
+    return `<header class="top"><button class="back" data-a="libBack">‹</button><h1 class="small-h">${ex.name}</h1><span></span></header>
+      <section class="card">
+        <p class="label">${EQUIP[ex.equip]} · ${ex.muscles.map(m => MUSCLES[m]).join(', ')}</p>
+        <div class="setting"><span>Charge de travail</span><button class="btn ghost sm" data-a="libLoad" data-ex="${libDetail}">${ex.bw ? loadLabel(libDetail, l ? l.w : 0) : l ? loadLabel(libDetail, l.w) : 'Saisir'}</button></div>
+        ${explainBlock(libDetail, true)}
+      </section>`;
+  }
+  const groups = {};
+  Object.entries(EXERCISES).forEach(([id, ex]) => {
+    const g = MUSCLES[ex.muscles[0]];
+    (groups[g] = groups[g] || []).push(id);
+  });
+  return `<header class="top"><button class="back" data-a="nav" data-v="settings">‹</button><h1>Exercices</h1><span></span></header>
+    <p class="small muted pad">Touche un exercice pour lire l’explication ou saisir ta charge de travail actuelle (celle avec laquelle tu fais tes séries). Sans charge saisie, l’appli calibre à la première séance.</p>
+    ${Object.entries(groups).map(([g, ids]) => `<section class="card"><p class="label">${g}</p><ul class="lib">${ids.map(id => `<li><button data-a="libOpen" data-ex="${id}"><span>${EXERCISES[id].name}${S.settings.known[id] ? ' <em>✓ connu</em>' : ''}</span><b>${S.loads[id] ? loadLabel(id, S.loads[id].w) : EXERCISES[id].bw ? '' : '—'}</b></button></li>`).join('')}</ul></section>`).join('')}`;
+}
+
+function render() {
+  let html = '';
+  if (view === 'home') html = homeView();
+  else if (view === 'preview' && preview) html = previewView();
+  else if (view === 'workout' && S.current) html = workoutView();
+  else if (view === 'history') html = historyView();
+  else if (view === 'progress') html = progressView();
+  else if (view === 'settings') html = settingsView();
+  else if (view === 'library') html = libraryView();
+  else { view = 'home'; html = homeView(); }
+  const showNav = !(view === 'workout' && S.current);
+  app.innerHTML = `<main class="${showNav ? 'withnav' : ''}">${html}</main>${showNav ? nav() : ''}${sheetView()}${toast ? `<div class="toast">${toast}</div>` : ''}`;
+  bindChartTips(app);
+}
+
+function startRest(duration, kind, next, note) {
+  const c = S.current;
+  c.rest = { endAt: Date.now() + duration * 1000, duration, kind, next, note };
+  lastBeep = null;
+  save();
+  window.scrollTo(0, 0);
+}
+
+function startWorkout() {
+  const p = preview;
+  S.current = {
+    sessionIndex: p.sessionIndex,
+    sessionId: p.sessionId,
+    name: p.name,
+    minutes: p.minutes,
+    phase: S.settings.phase,
+    startedAt: Date.now(),
+    items: p.items,
+    order: p.items.map(i => i.key),
+    activeKey: null,
+    warmup: { done: false, cardio: false, mob: [] },
+    curLoad: {},
+    apprDone: {},
+    rest: null,
+    showExplain: null,
+    adjustNotes: []
+  };
+  S.current.activeKey = nextTodoKey();
+  preview = null;
+  pickSession = null;
+  view = 'workout';
+  save();
+  keepAwake(true);
+}
+
+function activate(key) {
+  const c = S.current;
+  c.items.forEach(i => { if (i.status === 'active' && i.key !== key) i.status = 'todo'; });
+  c.activeKey = key;
+  if (key) c.items.find(i => i.key === key).status = 'active';
+}
+
+function replanAfterExercise() {
+  const c = S.current;
+  const left = c.minutes * 60 - elapsed();
+  const notes = shrinkToFit(c.items, left + 120, false, S.settings);
+  if (notes.length) flash('Séance ajustée au temps restant : ' + notes.join(' · '));
+}
+
+function finishItem(it) {
+  it.status = 'done';
+  replanAfterExercise();
+  activate(nextTodoKey());
+}
+
+function logSet(rir) {
+  const c = S.current;
+  const it = curItem();
+  const w = sheet.w ?? 0;
+  const set = { w, reps: sheet.reps, rir };
+  const calib = isCalibrating(it);
+  it.done.push(set);
+  sheet = null;
+  const nextW = nextSetLoad(it, set, calib, S.settings);
+  let note = '';
+  if (nextW !== w) {
+    note = nextW > w ? 'Charge augmentée : tu avais de la marge.' : 'Charge baissée pour rester dans la bonne zone de reps.';
+    if (calib) note = 'Charge calculée d’après ta série de calibrage.';
+  }
+  c.curLoad[it.key] = nextW;
+  if (it.done.length >= it.sets) {
+    const n = nextSessionLoad(it, S.settings);
+    if (n) S.loads[it.ex] = { ...n, lastW: it.done[0].w };
+    finishItem(it);
+    const nx = curItem();
+    const nextTxt = nx ? EXERCISES[nx.ex].name + ' · ' + loadLabel(nx.ex, curLoadFor(nx)) : 'Fin de séance';
+    startRest(nx ? Math.max(90, it.rest) : 0, 'rest', nextTxt, '');
+    if (!nx) c.rest = null;
+  } else {
+    startRest(it.rest, 'rest', `Série ${it.done.length + 1}/${it.sets} · ${loadLabel(it.ex, nextW)}`, note);
+  }
+  save();
+}
+
+function finishWorkout() {
+  const c = S.current;
+  c.items.filter(i => i.done.length && i.status !== 'done').forEach(i => {
+    const n = nextSessionLoad(i, S.settings);
+    if (n) S.loads[i.ex] = { ...n, lastW: i.done[0].w };
+  });
+  const entry = {
+    date: c.startedAt,
+    sessionId: c.sessionId,
+    name: c.name,
+    phase: c.phase,
+    minutes: mins(elapsed()),
+    exercises: c.items.filter(i => i.done.length).map(i => ({ ex: i.ex, sets: i.done }))
+  };
+  if (entry.exercises.length) S.history.unshift(entry);
+  S.rotation = (c.sessionIndex + 1) % SESSIONS.length;
+  S.current = null;
+  view = 'home';
+  save();
+  keepAwake(false);
+}
+
+const actions = {
+  nav: d => { view = d.v; libDetail = null; sheet = null; },
+  resume: () => { view = 'workout'; keepAwake(true); },
+  pick: d => { pickSession = +d.i === S.rotation % SESSIONS.length ? null : +d.i; },
+  time: d => { S.settings.lastTime = Math.max(20, Math.min(150, S.settings.lastTime + +d.d)); save(); },
+  timeset: d => { S.settings.lastTime = +d.m; save(); },
+  prepare: () => {
+    const idx = pickSession ?? (S.rotation % SESSIONS.length);
+    preview = planSession(idx, S.settings.lastTime, S.settings);
+    view = 'preview';
+  },
+  start: () => {
+    if (S.current) {
+      sheet = { type: 'confirm', title: 'Une séance est déjà en cours', text: 'La commencer quand même ? La séance en cours sera perdue.', yes: 'Commencer', then: () => { S.current = null; startWorkout(); } };
+      return;
+    }
+    startWorkout();
+  },
+  cardio: () => startRest(S.settings.warmupCardio * 60, 'cardio', 'Premier exercice', ''),
+  cardioDone: () => { S.current.warmup.cardio = true; save(); },
+  warmupDone: () => { S.current.warmup.done = true; S.current.warmup.cardio = true; activate(nextTodoKey()); save(); },
+  appr: (d, el) => {
+    const c = S.current;
+    const arr = c.apprDone[c.activeKey] = c.apprDone[c.activeKey] || [];
+    arr[+d.i] = el.checked;
+    save();
+    if (el.checked) startRest(45, 'rest', 'Série d’approche suivante ou 1re série', '');
+  },
+  load: d => {
+    const it = curItem();
+    const inc = incFor(it.ex, S.settings);
+    const cur = curLoadFor(it);
+    const base = cur == null ? 0 : cur;
+    S.current.curLoad[it.key] = clampLoad(it.ex, base + inc * +d.d, S.settings);
+    save();
+  },
+  loadEdit: () => {
+    const it = curItem();
+    sheet = { type: 'loadEdit', title: EXERCISES[it.ex].bw ? 'Lest (kg)' : 'Charge (kg)' + (EXERCISES[it.ex].perHand ? ' par haltère' : ''), value: curLoadFor(it), target: 'cur' };
+  },
+  libLoad: d => {
+    const ex = EXERCISES[d.ex];
+    sheet = { type: 'loadEdit', title: (ex.bw ? 'Lest' : 'Charge de travail') + ' · ' + ex.name, value: S.loads[d.ex] ? S.loads[d.ex].w : '', hint: 'La charge avec laquelle tu fais tes séries habituellement' + (ex.perHand ? ' (par haltère)' : '') + '. Laisse vide pour calibrer.', target: d.ex };
+  },
+  loadSave: () => {
+    const v = document.getElementById('loadInput').value;
+    const n = v === '' ? null : Math.max(0, parseFloat(v.replace(',', '.')));
+    if (sheet.target === 'cur') {
+      const it = curItem();
+      S.current.curLoad[it.key] = n;
+    } else if (n == null) {
+      delete S.loads[sheet.target];
+    } else {
+      S.loads[sheet.target] = { w: n, reps: null, date: Date.now() };
+    }
+    sheet = null;
+    save();
+  },
+  setDone: () => {
+    unlockAudio();
+    if (S.current.rest && S.current.rest.kind !== 'cardio') S.current.rest = null;
+    const it = curItem();
+    const w = curLoadFor(it);
+    if (w == null && !EXERCISES[it.ex].bw) {
+      sheet = { type: 'loadEdit', title: 'Quelle charge as-tu prise ?' + (EXERCISES[it.ex].perHand ? ' (par haltère)' : ''), value: '', target: 'cur' };
+      return;
+    }
+    const prevReps = it.done.length ? it.done[it.done.length - 1].reps : Math.round((it.reps[0] + it.reps[1]) / 2);
+    sheet = { type: 'set', reps: prevReps, w };
+  },
+  reps: d => { sheet.reps = Math.max(0, sheet.reps + +d.d); const e = document.getElementById('repsVal'); if (e) e.textContent = sheet.reps; return false; },
+  rir: d => logSet(+d.v === 1 ? 1.5 : +d.v),
+  closeSheet: () => { sheet = null; },
+  confirmYes: () => { const f = sheet.then; sheet = null; f(); },
+  restAdj: d => { const r = S.current.rest; r.endAt += +d.d * 1000; r.duration = Math.max(r.duration, (r.endAt - Date.now()) / 1000); save(); },
+  restEnd: () => {
+    const c = S.current;
+    if (c.rest && c.rest.kind === 'cardio') c.warmup.cardio = true;
+    c.rest = null;
+    save();
+  },
+  later: () => {
+    const c = S.current;
+    const it = curItem();
+    if (it.done.length) { flash('Termine cet exercice ou passe-le : tu as déjà commencé.'); return; }
+    c.order = c.order.filter(k => k !== it.key).concat(it.key);
+    it.status = 'todo';
+    const nk = nextTodoKey();
+    if (nk === it.key) { flash('C’est le dernier exercice restant.'); activate(it.key); return; }
+    activate(nk);
+    flash(EXERCISES[it.ex].name + ' déplacé en fin de séance.');
+    save();
+  },
+  swap: () => { sheet = { type: 'swap' }; },
+  swapTo: d => {
+    const it = curItem();
+    it.ex = d.ex;
+    it.rest = baseRest(d.ex, it.prio);
+    delete S.current.curLoad[it.key];
+    sheet = null;
+    save();
+  },
+  skip: () => {
+    sheet = { type: 'confirm', title: 'Passer cet exercice ?', text: 'Les séries déjà faites sont gardées.', yes: 'Passer', then: () => {
+      const it = curItem();
+      if (it.done.length) {
+        const n = nextSessionLoad(it, S.settings);
+        if (n) S.loads[it.ex] = { ...n, lastW: it.done[0].w };
+        it.status = 'done';
+      } else it.status = 'dropped';
+      activate(nextTodoKey());
+      save();
+    } };
+  },
+  jump: d => { activate(d.k); save(); window.scrollTo(0, 0); },
+  explain: d => { S.current.showExplain = d.ex; },
+  known: d => {
+    if (S.settings.known[d.ex]) delete S.settings.known[d.ex];
+    else S.settings.known[d.ex] = true;
+    if (S.current) S.current.showExplain = null;
+    save();
+  },
+  endEarly: () => {
+    sheet = { type: 'confirm', title: 'Finir la séance maintenant ?', text: 'Les séries faites seront enregistrées et la prochaine séance de la rotation sera proposée.', yes: 'Finir', then: () => {
+      const c = S.current;
+      c.warmup.done = true;
+      c.items.forEach(i => { if (i.status === 'todo' || i.status === 'active') i.status = i.done.length ? 'done' : 'dropped'; });
+      c.activeKey = null;
+      c.rest = null;
+      save();
+    } };
+  },
+  finish: () => finishWorkout(),
+  delHist: d => {
+    sheet = { type: 'confirm', title: 'Supprimer cette séance ?', text: 'Elle disparaîtra de l’historique et des courbes. Les charges prévues ne changent pas.', yes: 'Supprimer', then: () => { S.history.splice(+d.i, 1); save(); } };
+  },
+  phase: d => { S.settings.phase = d.v; save(); },
+  approachT: () => { S.settings.approach = !S.settings.approach; save(); },
+  sound: () => { S.settings.sound = !S.settings.sound; unlockAudio(); save(); },
+  cardioType: d => { S.settings.cardioType = d.v; save(); },
+  cardioMin: d => { S.settings.warmupCardio = Math.max(0, Math.min(15, S.settings.warmupCardio + +d.d)); save(); },
+  rot: d => { S.rotation = +d.i; pickSession = null; save(); },
+  incr: d => {
+    const steps = [0.5, 1, 1.25, 2, 2.5, 5, 10];
+    const cur = S.settings.increments[d.k];
+    let i = steps.indexOf(cur);
+    if (i < 0) i = 3;
+    i = Math.max(0, Math.min(steps.length - 1, i + +d.d));
+    S.settings.increments[d.k] = steps[i];
+    save();
+  },
+  maxDb: d => { S.settings.maxDumbbell = Math.max(10, Math.min(80, S.settings.maxDumbbell + +d.d)); save(); },
+  libOpen: d => { libDetail = d.ex; },
+  libBack: () => { libDetail = null; },
+  wipe: () => {
+    sheet = { type: 'confirm', title: 'Tout effacer ?', text: 'Historique, charges et réglages seront supprimés définitivement de ce téléphone.', yes: 'Tout effacer', then: () => { S = store.reset(); view = 'home'; } };
+  }
+};
+
+app.addEventListener('click', e => {
+  const el = e.target.closest('[data-a]');
+  if (!el || el.tagName === 'SELECT') return;
+  const a = actions[el.dataset.a];
+  if (!a) return;
+  if (el.tagName === 'INPUT') {
+    const r = a(el.dataset, el);
+    if (r !== false) render();
+    return;
+  }
+  e.preventDefault();
+  const r = a(el.dataset, el);
+  if (r !== false) render();
+});
+
+app.addEventListener('change', e => {
+  if (e.target.dataset.a === 'progSel') {
+    progressEx = e.target.value;
+    render();
+  }
+});
+
+setInterval(() => {
+  const c = S.current;
+  if (!c || view !== 'workout') return;
+  const el = document.getElementById('elapsed');
+  if (el) el.textContent = mmss(elapsed());
+  const b = document.getElementById('budget');
+  if (b) {
+    const remaining = estimate(c.items, !c.warmup.done, S.settings);
+    const left = c.minutes * 60 - elapsed();
+    b.textContent = budgetText(remaining, left);
+    b.classList.toggle('late', remaining > left + 60);
+  }
+  if (!c.rest) return;
+  const left = (c.rest.endAt - Date.now()) / 1000;
+  const sec = Math.ceil(left);
+  if (S.settings.sound && sec !== lastBeep) {
+    if (sec <= 3 && sec >= 1) tick();
+    if (sec === 0) doneSound();
+  }
+  lastBeep = sec;
+  const ov = document.getElementById('overlay');
+  if (!ov) return;
+  if (left <= 0) {
+    if (!ov.classList.contains('go')) {
+      ov.classList.add('go');
+      if (c.rest.kind === 'cardio') c.warmup.cardio = true;
+      render();
+    }
+    if (left < -8 && c.rest.kind !== 'cardio') { c.rest = null; save(); render(); }
+    return;
+  }
+  const C = 2 * Math.PI * 88;
+  const frac = Math.max(0, Math.min(1, left / c.rest.duration));
+  const f = document.getElementById('ringFill');
+  if (f) f.setAttribute('stroke-dashoffset', C * (1 - frac));
+  const t = document.getElementById('ringTxt');
+  if (t) t.textContent = mmss(left);
+}, 250);
+
+if (S.current) keepAwake(true);
+render();
+
+if ('serviceWorker' in navigator) {
+  window.addEventListener('load', () => navigator.serviceWorker.register('sw.js').catch(() => {}));
+}
