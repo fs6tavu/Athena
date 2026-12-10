@@ -448,3 +448,25 @@ select {
 h1.brand { display: flex; align-items: center; gap: 10px; color: var(--accent2); }
 h1.brand img { width: 30px; height: 30px; border-radius: 8px; }
 .perside { display: inline-block; margin: 4px 0 2px; padding: 2px 8px; border-radius: 6px; background: var(--accent2); color: #2a1a08; font-size: 12px; font-weight: 800; letter-spacing: .06em; }
+.pace { display: inline-block; padding: 0 6px; border-radius: 6px; background: var(--card2); color: var(--accent2); font-weight: 700; font-size: 13px; white-space: nowrap; }
+.steps { margin: 8px 0 12px; padding-left: 18px; }
+.steps li { margin: 6px 0; }
+.card.runs.done { border: 1px solid #2f5a45; }
+.card.warn { background: #33281a; border: 1px solid #6a5226; }
+.zones { list-style: none; margin: 4px 0; padding: 0; display: grid; gap: 10px; }
+.zones li { display: grid; grid-template-columns: 90px 1fr; gap: 2px 10px; }
+.zones strong { grid-row: span 2; }
+.zones span { color: var(--accent2); font-weight: 700; font-size: 14px; }
+.zones em { color: var(--muted); font-size: 13px; font-style: normal; }
+.planweeks { padding-left: 0; list-style: none; margin: 10px 0 0; display: grid; gap: 8px; }
+.planweeks li { display: grid; gap: 2px; padding: 8px 10px; border-radius: 10px; background: var(--card2); font-size: 13.5px; }
+.planweeks li span { color: var(--muted); }
+.planweeks li.cur { outline: 2px solid var(--accent); }
+.runsheet .fields { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; margin: 12px 0; }
+.runsheet .fields label { display: grid; gap: 4px; font-size: 13px; color: var(--muted); }
+.runsheet .fields small { font-size: 11px; }
+.runsheet input[type=number], .runsheet input[type=text] { width: 100%; font-size: 20px; font-weight: 700; text-align: center; padding: 10px 6px; border-radius: 12px; border: 1px solid var(--line); background: var(--card2); color: var(--text); font-family: inherit; }
+.runsheet .dur { display: flex; align-items: center; gap: 4px; }
+.runsheet .dur b { color: var(--muted); }
+.runsheet .seg { margin-bottom: 12px; }
+.dateinp { font: inherit; font-size: 15px; padding: 8px 10px; border-radius: 10px; border: 1px solid var(--line); background: var(--card2); color: var(--text); color-scheme: dark; }

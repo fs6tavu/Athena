@@ -10,7 +10,8 @@ function niceStep(range) {
   return (n < 1.5 ? 1 : n < 3.5 ? 2 : n < 7.5 ? 5 : 10) * p;
 }
 
-export function lineChart(points, unit) {
+export function lineChart(points, unit, fmt) {
+  const f = fmt || (v => Math.round(v * 10) / 10);
   if (!points.length) return '<p class="muted">Pas encore de données.</p>';
   const W = 340, H = 200, L = 40, R = 14, T = 16, B = 28;
   const ys = points.map(p => p.y);
@@ -24,12 +25,12 @@ export function lineChart(points, unit) {
   const y = v => T + (H - T - B) * (1 - (v - lo) / (hi - lo));
   let grid = '';
   for (let v = lo; v <= hi + 1e-9; v += step) {
-    grid += `<line class="grid" x1="${L}" x2="${W - R}" y1="${y(v)}" y2="${y(v)}"/><text class="axis" x="${L - 6}" y="${y(v) + 4}" text-anchor="end">${Math.round(v * 10) / 10}</text>`;
+    grid += `<line class="grid" x1="${L}" x2="${W - R}" y1="${y(v)}" y2="${y(v)}"/><text class="axis" x="${L - 6}" y="${y(v) + 4}" text-anchor="end">${f(v)}</text>`;
   }
   const labelIdx = n <= 4 ? points.map((_, i) => i) : [0, Math.floor((n - 1) / 2), n - 1];
   const xl = labelIdx.map(i => `<text class="axis" x="${x(i)}" y="${H - 8}" text-anchor="middle">${fmtDate(points[i].t)}</text>`).join('');
   const path = points.map((p, i) => (i ? 'L' : 'M') + x(i).toFixed(1) + ' ' + y(p.y).toFixed(1)).join(' ');
-  const dots = points.map((p, i) => `<g class="pt" data-tip="${fmtDate(p.t)} : ${p.label || (Math.round(p.y * 10) / 10 + ' ' + unit)}" data-x="${x(i)}" data-y="${y(p.y)}"><circle class="hit" cx="${x(i)}" cy="${y(p.y)}" r="14"/><circle class="dot" cx="${x(i)}" cy="${y(p.y)}" r="4"/></g>`).join('');
+  const dots = points.map((p, i) => `<g class="pt" data-tip="${fmtDate(p.t)} : ${p.label || (f(p.y) + ' ' + unit)}" data-x="${x(i)}" data-y="${y(p.y)}"><circle class="hit" cx="${x(i)}" cy="${y(p.y)}" r="14"/><circle class="dot" cx="${x(i)}" cy="${y(p.y)}" r="4"/></g>`).join('');
   return `<div class="chart"><svg viewBox="0 0 ${W} ${H}" class="line-chart">${grid}${xl}<path class="line" d="${path}"/>${dots}<g class="tip" visibility="hidden"><rect rx="6" height="24"/><text y="16"></text></g></svg></div>`;
 }
 

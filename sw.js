@@ -1,4 +1,4 @@
-const CACHE = 'athena-v2';
+const CACHE = 'athena-v3';
 const FILES = [
   './',
   'index.html',
@@ -8,6 +8,8 @@ const FILES = [
   'js/data.js',
   'js/engine.js',
   'js/store.js',
+  'js/run.js',
+  'js/rundata.js',
   'js/body.js',
   'js/audio.js',
   'js/charts.js',

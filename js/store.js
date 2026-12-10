@@ -1,9 +1,10 @@
 import { DEFAULT_SETTINGS } from './data.js';
+import { RUN_DEFAULT } from './rundata.js';
 
 const KEY = 'athena-v1';
 
 function fresh() {
-  return { settings: structuredClone(DEFAULT_SETTINGS), rotation: 0, loads: {}, history: [], current: null };
+  return { settings: structuredClone(DEFAULT_SETTINGS), rotation: 0, loads: {}, history: [], current: null, run: structuredClone(RUN_DEFAULT) };
 }
 
 export function load() {
@@ -13,6 +14,7 @@ export function load() {
     const s = JSON.parse(raw);
     const base = fresh();
     s.settings = { ...base.settings, ...s.settings, increments: { ...base.settings.increments, ...(s.settings || {}).increments } };
+    s.run = { ...base.run, ...(s.run || {}) };
     return { ...base, ...s };
   } catch (e) {
     return fresh();
