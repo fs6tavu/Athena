@@ -17,6 +17,7 @@ const FRONT = {
     obliques: `<ellipse cx="47" cy="76" rx="4" ry="10"/><ellipse cx="73" cy="76" rx="4" ry="10"/>`,
     quadriceps: `<ellipse cx="49" cy="140" rx="8" ry="20"/><ellipse cx="71" cy="140" rx="8" ry="20"/>`,
     adducteurs: `<ellipse cx="57" cy="131" rx="2.8" ry="12"/><ellipse cx="63" cy="131" rx="2.8" ry="12"/>`,
+    flechisseurs: `<ellipse cx="50" cy="111" rx="6" ry="4.5"/><ellipse cx="70" cy="111" rx="6" ry="4.5"/>`,
     mollets: `<ellipse cx="49" cy="178" rx="4" ry="12"/><ellipse cx="71" cy="178" rx="4" ry="12"/>`
   }
 };

@@ -12,6 +12,8 @@ import {
   planState, buildPlan, weekLogs, zoneInfo, hrMax, sessionMin, fmtMin, fmtPace, fmtDur,
   adaptPace, refFrom, weeklyKm, startOfDay
 } from './run.js';
+import { FLEX_EX, FLEX_PHASES } from './flexdata.js';
+import { buildRoutine, tightSideFrom, nextIntense, pnfCues, SWITCH_SEC } from './flex.js';
 
 let S = store.load();
 let view = S.current ? 'workout' : 'home';
@@ -23,6 +25,12 @@ let progressEx = null;
 let libDetail = null;
 let wakeLock = null;
 let lastBeep = null;
+let flexIntense = null;
+let flexShowHome = false;
+let flexExplainOpen = null;
+let flexLastSec = null;
+let flexLastPnf = null;
+let flexMSel = 'lg';
 
 const app = document.getElementById('app');
 const save = () => store.save(S);
@@ -96,12 +104,12 @@ async function keepAwake(on) {
 }
 
 document.addEventListener('visibilitychange', () => {
-  if (document.visibilityState === 'visible' && S.current) keepAwake(true);
+  if (document.visibilityState === 'visible' && (S.current || S.flexCur)) keepAwake(true);
   if (document.visibilityState === 'visible') render();
 });
 
 function nav() {
-  const tabs = [['home', 'Muscu', 'M4 12h16M4 6h16M4 18h10'], ['run', 'Course', 'M14 4.5a1.5 1.5 0 1 0 0 .1M7 21l3-6 3 2v4M5 12l3-3 4 1 3 3 3 1'], ['history', 'Historique', 'M12 7v5l3 3M12 3a9 9 0 1 0 0 18 9 9 0 0 0 0-18'], ['progress', 'Progrès', 'M4 19l5-6 4 3 7-9'], ['settings', 'Réglages', 'M12 15a3 3 0 1 0 0-6 3 3 0 0 0 0 6M19 12l2-1-2-4-2 1-2-2V4h-4v2L9 8 7 7l-2 4 2 1v0l-2 1 2 4 2-1 2 2v2h4v-2l2-2 2 1 2-4z']];
+  const tabs = [['home', 'Muscu', 'M4 12h16M4 6h16M4 18h10'], ['run', 'Course', 'M14 4.5a1.5 1.5 0 1 0 0 .1M7 21l3-6 3 2v4M5 12l3-3 4 1 3 3 3 1'], ['flex', 'Souplesse', 'M12 4.5a1.5 1.5 0 1 0 0 .1M3 20l5-6h8l5 6M9 14l3-6 3 6'], ['history', 'Historique', 'M12 7v5l3 3M12 3a9 9 0 1 0 0 18 9 9 0 0 0 0-18'], ['progress', 'Progrès', 'M4 19l5-6 4 3 7-9'], ['settings', 'Réglages', 'M12 15a3 3 0 1 0 0-6 3 3 0 0 0 0 6M19 12l2-1-2-4-2 1-2-2V4h-4v2L9 8 7 7l-2 4 2 1v0l-2 1 2 4 2-1 2 2v2h4v-2l2-2 2 1 2-4z']];
   const cur = view === 'workout' || view === 'preview' ? 'home' : view === 'library' ? 'settings' : view;
   return `<nav class="tabs">${tabs.map(([v, l, d]) => `<button data-a="nav" data-v="${v}" class="${cur === v ? 'on' : ''}"><svg viewBox="0 0 24 24"><path d="${d}"/></svg><span>${l}</span></button>`).join('')}</nav>`;
 }
@@ -215,7 +223,7 @@ function warmupView() {
 }
 
 function explainBlock(exId, forceOpen) {
-  const ex = EXERCISES[exId];
+  const ex = exId.startsWith('f:') ? FLEX_EX[exId.slice(2)] : EXERCISES[exId];
   const known = S.settings.known[exId];
   if (known && !forceOpen) {
     return `<button class="link" data-a="explain" data-ex="${exId}">Afficher l’explication</button>`;
@@ -400,6 +408,7 @@ function sheetView() {
     </div>`;
   }
   if (sheet.type === 'runLog') return runLogSheet();
+  if (sheet.type === 'flexMeasure') return flexMeasureSheet();
   if (sheet.type === 'runRef') return runRefSheet();
   if (sheet.type === 'confirm') {
     return `<div class="sheet-bg" data-a="closeSheet"></div><div class="sheet">
@@ -461,7 +470,8 @@ function progressView() {
       <p class="label">Séries par muscle · 7 derniers jours</p>
       ${volumeBars(rows)}
     </section>
-    ${runProgress()}`;
+    ${runProgress()}
+    ${flexProgress()}`;
 }
 
 function settingsView() {
@@ -711,6 +721,256 @@ function num(v) {
   return isFinite(n) ? n : 0;
 }
 
+const SIDE_TXT = { droit: 'Côté droit', gauche: 'Côté gauche' };
+const FLEX_FEEL = { facile: 'Facile', correct: 'Correct', dur: 'Difficile' };
+const MKEYS = { lg: 'Latéral jambe gauche devant', ld: 'Latéral jambe droite devant', fa: 'Facial' };
+
+function flexIntenseToday() {
+  return flexIntense ?? nextIntense(S.flex.logs);
+}
+
+function flexPlan() {
+  const F = S.flex;
+  return buildRoutine(F.phase, F.lastTime, flexIntenseToday(), tightSideFrom(F.measures[0]));
+}
+
+function groupSteps(steps) {
+  const groups = [];
+  steps.forEach((s, i) => {
+    const g = groups[groups.length - 1];
+    if (g && g.ex === s.ex && !s.bonus) { g.steps.push(i); return; }
+    if (g && g.ex === s.ex && s.bonus) { g.bonus = i; g.steps.push(i); return; }
+    groups.push({ ex: s.ex, steps: [i], bonus: null });
+  });
+  return groups;
+}
+
+function groupText(g, steps) {
+  const first = steps[g.steps[0]];
+  const ex = FLEX_EX[g.ex];
+  const normal = g.steps.filter(i => !steps[i].bonus);
+  const sets = first.sets || 1;
+  let t;
+  if (g.ex === 'jambeLevee') t = '8 levées par côté';
+  else if (g.ex === 'cosaque') t = '6 descentes par côté';
+  else if (ex.sides) t = (sets > 1 ? sets + ' × ' : '') + mmss(first.dur) + ' par côté';
+  else t = (normal.length > 1 ? normal.length + ' × ' : '') + mmss(first.dur);
+  if (g.bonus != null) t += ` · +1 ${SIDE_TXT[steps[g.bonus].side].toLowerCase()} (le plus raide)`;
+  if (first.pnf) t += ' · contracter-relâcher';
+  return t;
+}
+
+function flexProgress() {
+  const ms = S.flex.measures.slice().reverse();
+  if (!ms.length) return '';
+  const pts = ms.filter(m => m[flexMSel] != null).map(m => ({ t: m.date, y: m[flexMSel], label: m[flexMSel] + ' cm du sol' }));
+  return `<section class="card">
+    <p class="label">Souplesse · distance au sol</p>
+    <div class="seg sm">${Object.entries(MKEYS).map(([k, l]) => `<button data-a="flexMSel" data-v="${k}" class="${flexMSel === k ? 'on' : ''}">${k === 'fa' ? 'Facial' : k === 'lg' ? 'Latéral G' : 'Latéral D'}</button>`).join('')}</div>
+    <p class="small muted">${MKEYS[flexMSel]} : distance entre ton bassin et le sol. Objectif : 0 cm.</p>
+    ${lineChart(pts, 'cm')}
+  </section>`;
+}
+
+function flexHome() {
+  const F = S.flex;
+  const ph = FLEX_PHASES[F.phase];
+  const intense = flexIntenseToday();
+  const r = flexPlan();
+  const lastM = F.measures[0];
+  const due = !lastM || Date.now() - lastM.date > 6.5 * 86400000;
+  const ready2 = F.phase === 'lateral' && lastM && lastM.lg != null && lastM.ld != null && lastM.lg <= 5 && lastM.ld <= 5;
+  const week = F.logs.filter(l => l.date > Date.now() - 7 * 86400000).length;
+  const groups = groupSteps(r.steps);
+  return `
+    <header class="top"><h1>Souplesse</h1><button class="chip" data-a="flexPhaseOpen">${ph.short}</button></header>
+    ${S.flexCur ? `<div class="card accent"><h3>Routine en cours</h3><button class="btn primary" data-a="flexResume">Reprendre</button></div>` : ''}
+    <section class="card">
+      <p class="label">Objectif · phase ${F.phase === 'lateral' ? '1' : '2'}</p>
+      <h2>${ph.label}</h2>
+      <p class="small muted">${week ? week + (week > 1 ? ' routines' : ' routine') + ' ces 7 derniers jours. ' : ''}Règle d’or : ça doit tirer, jamais faire mal. Ne force jamais à froid et ne rebondis jamais.</p>
+    </section>
+    ${ready2 ? `<section class="card accent"><h3>Bravo, tu es à 5 cm du sol ou moins des deux côtés ! 🎉</h3><p class="small">Tu peux passer au grand écart facial. Le latéral sera entretenu dans chaque routine.</p><button class="btn primary" data-a="flexPhase" data-v="facial">Passer au facial</button></section>` : ''}
+    ${due ? `<section class="card"><p class="label">Mesure de la semaine</p><p class="small">${lastM ? 'Une semaine est passée : mesure où tu en es.' : 'Commence par mesurer ton point de départ.'} De préférence en fin de routine, quand tu es bien échauffée.</p><button class="btn" data-a="flexMeasure">Mesurer</button></section>` : ''}
+    <section class="card">
+      <p class="label">Aujourd’hui</p>
+      <div class="seg"><button data-a="flexIntense" data-v="1" class="${intense ? 'on' : ''}">Jour intense</button><button data-a="flexIntense" data-v="0" class="${intense ? '' : 'on'}">Jour doux</button></div>
+      <p class="small muted">${intense ? 'Maintiens longs et contracter-relâcher sur les étirements clés.' : 'Maintiens plus courts, sans forcer : tu récupères tout en gardant ta souplesse.'} L’appli alterne toute seule un jour intense et un jour doux.</p>
+    </section>
+    <section class="card">
+      <p class="label">Temps disponible</p>
+      <div class="timepick">
+        <button class="round" data-a="flexTime" data-d="-1">−</button>
+        <div class="big">${F.lastTime}<small> min</small></div>
+        <button class="round" data-a="flexTime" data-d="1">+</button>
+      </div>
+      <div class="chips">${[5, 10, 15, 20].map(m => `<button class="chip ${F.lastTime === m ? 'on' : ''}" data-a="flexTimeSet" data-m="${m}">${m}</button>`).join('')}</div>
+    </section>
+    <section class="card">
+      <p class="label">Ta routine · ≈ ${Math.round(r.est / 60)} min</p>
+      ${r.notes.length ? `<div class="notes"><ul>${r.notes.map(n => `<li>${n}</li>`).join('')}</ul></div>` : ''}
+      <ul class="plan">${groups.map(g => `<li><div><strong>${FLEX_EX[g.ex].name}</strong><span class="muted small">${groupText(g, r.steps)}</span></div></li>`).join('')}</ul>
+    </section>
+    <button class="btn primary big-btn" data-a="flexStart">Commencer</button>
+    ${flexProgress()}
+    <section class="card">
+      <p class="label">Phase</p>
+      <div class="seg">${Object.entries(FLEX_PHASES).map(([k, p]) => `<button data-a="flexPhase" data-v="${k}" class="${F.phase === k ? 'on' : ''}">${p.label.replace('Grand écart ', '')}</button>`).join('')}</div>
+      <p class="small muted">Latéral : une jambe devant, une derrière. Facial : jambes écartées sur les côtés.</p>
+      <button class="btn ghost" data-a="flexMeasure">Saisir une mesure</button>
+    </section>
+    ${F.logs.length ? `<section class="card"><p class="label">Mes routines</p><ul class="plan">${F.logs.slice(0, 15).map(l => `<li><div><strong>${dateFr(l.date)}</strong><span class="muted small">${FLEX_PHASES[l.phase] ? FLEX_PHASES[l.phase].short : ''} · ${l.minutes} min · ${l.intense ? 'intense' : 'doux'} · ${FLEX_FEEL[l.feel] || ''}</span></div></li>`).join('')}</ul></section>` : ''}
+  `;
+}
+
+function pnfState(step, elapsedSec) {
+  if (!step.pnf) return null;
+  for (const c of pnfCues(step.dur)) {
+    if (elapsedSec >= c && elapsedSec < c + 5) return 'push';
+    if (elapsedSec >= c + 5 && elapsedSec < c + 10) return 'relax';
+  }
+  return null;
+}
+
+function pnfBanner(st) {
+  if (st === 'push') return '<div class="pnf push">POUSSE 5 s contre le sol</div>';
+  if (st === 'relax') return '<div class="pnf relax">RELÂCHE et descends un peu</div>';
+  return '';
+}
+
+function flexLeft(f) {
+  return f.paused ? f.remain : (f.endAt - Date.now()) / 1000;
+}
+
+function flexRunView() {
+  const f = S.flexCur;
+  const C = 2 * Math.PI * 88;
+  const head = `<header class="top wk">
+      <button class="back" data-a="flexHide">‹</button>
+      <div class="clock"><span id="flexElapsed">${mmss((Date.now() - f.startedAt) / 1000)}</span><small>Souplesse · ${f.intense ? 'jour intense' : 'jour doux'}</small></div>
+      ${f.mode === 'done' ? '<span></span>' : '<button class="chip" data-a="flexEnd">Finir</button>'}
+    </header>`;
+  if (f.mode === 'done') {
+    return `${head}
+      <section class="card accent"><h2>Routine terminée 🎉</h2><p>${mmss(((f.doneAt || Date.now()) - f.startedAt) / 1000)} · bravo pour ta régularité !</p></section>
+      <section class="card"><p class="label">Comment c’était ?</p>
+        <div class="seg">${Object.entries(FLEX_FEEL).map(([k, l]) => `<button data-a="flexFeel" data-v="${k}" class="${f.feel === k ? 'on' : ''}">${l}</button>`).join('')}</div>
+      </section>
+      ${S.flex.measures[0] && Date.now() - S.flex.measures[0].date < 6.5 * 86400000 ? '' : '<section class="card"><p class="small">Tu es bien échauffée : c’est le bon moment pour la mesure de la semaine.</p><button class="btn" data-a="flexMeasure">Mesurer</button></section>'}
+      <button class="btn primary big-btn" data-a="flexSave">Enregistrer</button>`;
+  }
+  const step = f.steps[f.idx];
+  const ex = FLEX_EX[step.ex];
+  const left = flexLeft(f);
+  const total = f.mode === 'switch' ? SWITCH_SEC : step.dur;
+  const frac = Math.max(0, Math.min(1, left / total));
+  const pnf = f.mode === 'hold' ? pnfState(step, step.dur - left) : null;
+  const groups = groupSteps(f.steps);
+  const sideTxt = step.side ? SIDE_TXT[step.side] + (step.bonus ? ' · maintien en plus (côté le plus raide)' : '') : (step.sets > 1 ? 'Série ' + step.set + ' / ' + step.sets : '');
+  return `${head}
+    <section class="card flexstep ${f.mode}">
+      <p class="label">${f.mode === 'switch' ? 'Prépare-toi · ' : ''}Étape ${f.idx + 1} / ${f.steps.length}</p>
+      <h2>${ex.name}</h2>
+      ${sideTxt ? `<p class="flexside">${sideTxt}</p>` : ''}
+      <div class="flexring">
+        <svg viewBox="0 0 200 200"><circle class="track" cx="100" cy="100" r="88"/><circle id="flexFill" class="fill" cx="100" cy="100" r="88" stroke-dasharray="${C}" stroke-dashoffset="${C * (1 - frac)}"/></svg>
+        <div><b id="flexTxt">${mmss(Math.ceil(left))}</b><small>${f.paused ? 'En pause' : f.mode === 'switch' ? 'Installe-toi' : step.ex === 'jambeLevee' ? '8 levées lentes' : step.ex === 'cosaque' ? '6 descentes lentes' : step.ex === 'echauffement' ? 'Échauffe-toi' : 'Tiens et respire'}</small></div>
+      </div>
+      <div id="pnfBox">${pnfBanner(pnf)}</div>
+      ${step.pnf && f.mode === 'hold' ? '<p class="small muted">Contracter-relâcher : au signal, pousse 5 s contre le sol avec la jambe étirée, sans bouger, puis relâche et descends un peu plus bas.</p>' : ''}
+      <div class="row three">
+        <button class="btn ghost sm" data-a="flexPause">${f.paused ? 'Reprendre' : 'Pause'}</button>
+        <button class="btn ghost sm" data-a="flexAdd">+15 s</button>
+        <button class="btn ghost sm" data-a="flexSkip">Passer</button>
+      </div>
+      ${explainBlock('f:' + step.ex, flexExplainOpen === 'f:' + step.ex)}
+    </section>
+    <section class="card"><p class="label">Toute la routine</p>
+      <ul class="olist">${groups.map(g => {
+        const cur = g.steps.includes(f.idx);
+        const done = g.steps[g.steps.length - 1] < f.idx;
+        return `<li class="${done ? 'done' : ''}${cur ? ' active' : ''}"><button ${!cur && !done ? `data-a="flexJump" data-i="${g.steps[0]}"` : 'disabled'}><span>${FLEX_EX[g.ex].name}</span><em>${cur ? 'en cours' : done ? '✓' : groupText(g, f.steps).split(' · ')[0]}</em></button></li>`;
+      }).join('')}</ul>
+      <p class="small muted">Touche un exercice pour le faire maintenant.</p>
+    </section>`;
+}
+
+function flexView() {
+  if (S.flexCur && !flexShowHome) return flexRunView();
+  return flexHome();
+}
+
+function flexMeasureSheet() {
+  const f = sheet;
+  return `<div class="sheet-bg" data-a="closeSheet"></div><div class="sheet runsheet">
+    <h3>Mesure de la semaine</h3>
+    <p class="small muted">Descends au maximum sans douleur, mains en appui, et mesure avec un mètre la distance entre le bas de ton bassin (l’entrejambe) et le sol. Laisse vide ce que tu ne mesures pas.</p>
+    <div class="fields one">
+      ${Object.entries(MKEYS).map(([k, l]) => `<label><span>${l}</span><input type="number" inputmode="decimal" data-f="${k}" value="${f[k]}" placeholder="cm"></label>`).join('')}
+    </div>
+    <div class="row"><button class="btn ghost" data-a="closeSheet">Annuler</button><button class="btn primary" data-a="flexMeasureSave">Enregistrer</button></div>
+  </div>`;
+}
+
+function flexAdvance() {
+  const f = S.flexCur;
+  if (f.mode === 'switch') {
+    f.mode = 'hold';
+    f.endAt = Date.now() + f.steps[f.idx].dur * 1000;
+  } else {
+    f.idx += 1;
+    if (f.idx >= f.steps.length) {
+      f.mode = 'done';
+      f.doneAt = Date.now();
+      keepAwake(!!S.current);
+    } else {
+      f.mode = 'switch';
+      f.endAt = Date.now() + SWITCH_SEC * 1000;
+    }
+  }
+  flexLastSec = null;
+  flexLastPnf = null;
+  save();
+}
+
+function flexTick() {
+  const f = S.flexCur;
+  if (!f) return;
+  const onView = view === 'flex' && !flexShowHome;
+  const el = document.getElementById('flexElapsed');
+  if (el && onView && f.mode !== 'done') el.textContent = mmss((Date.now() - f.startedAt) / 1000);
+  if (f.mode === 'done' || f.paused) return;
+  const left = (f.endAt - Date.now()) / 1000;
+  const sec = Math.ceil(left);
+  if (S.settings.sound && sec !== flexLastSec) {
+    if (f.mode === 'switch' && sec <= 3 && sec >= 1) tick();
+    if (f.mode === 'hold' && sec === 0) doneSound();
+  }
+  flexLastSec = sec;
+  if (left <= 0) {
+    flexAdvance();
+    if (onView) render();
+    return;
+  }
+  if (!onView) return;
+  const step = f.steps[f.idx];
+  if (f.mode === 'hold') {
+    const st = pnfState(step, step.dur - left);
+    if (st !== flexLastPnf) {
+      if (st && S.settings.sound) tick();
+      flexLastPnf = st;
+      const box = document.getElementById('pnfBox');
+      if (box) box.innerHTML = pnfBanner(st);
+    }
+  }
+  const total = f.mode === 'switch' ? SWITCH_SEC : step.dur;
+  const C = 2 * Math.PI * 88;
+  const fill = document.getElementById('flexFill');
+  if (fill) fill.setAttribute('stroke-dashoffset', C * (1 - Math.max(0, Math.min(1, left / total))));
+  const t = document.getElementById('flexTxt');
+  if (t) t.textContent = mmss(sec);
+}
+
 function render() {
   let html = '';
   if (view === 'home') html = homeView();
@@ -721,8 +981,9 @@ function render() {
   else if (view === 'settings') html = settingsView();
   else if (view === 'library') html = libraryView();
   else if (view === 'run') html = runView();
+  else if (view === 'flex') html = flexView();
   else { view = 'home'; html = homeView(); }
-  const showNav = !(view === 'workout' && S.current);
+  const showNav = !(view === 'workout' && S.current) && !(view === 'flex' && S.flexCur && !flexShowHome);
   app.innerHTML = `<main class="${showNav ? 'withnav' : ''}">${html}</main>${showNav ? nav() : ''}${sheetView()}${toast ? `<div class="toast">${toast}</div>` : ''}`;
   bindChartTips(app);
 }
@@ -948,11 +1209,12 @@ const actions = {
     } };
   },
   jump: d => { activate(d.k); save(); window.scrollTo(0, 0); },
-  explain: d => { S.current.showExplain = d.ex; },
+  explain: d => { if (d.ex.startsWith('f:')) flexExplainOpen = d.ex; else S.current.showExplain = d.ex; },
   known: d => {
     if (S.settings.known[d.ex]) delete S.settings.known[d.ex];
     else S.settings.known[d.ex] = true;
     if (S.current) S.current.showExplain = null;
+    flexExplainOpen = null;
     save();
   },
   endEarly: () => {
@@ -986,6 +1248,77 @@ const actions = {
   },
   maxDb: d => { S.settings.maxDumbbell = Math.max(10, Math.min(80, S.settings.maxDumbbell + +d.d)); save(); },
   libOpen: d => { libDetail = d.ex; },
+  flexTime: d => { S.flex.lastTime = Math.max(5, Math.min(20, S.flex.lastTime + +d.d)); save(); },
+  flexTimeSet: d => { S.flex.lastTime = +d.m; save(); },
+  flexIntense: d => { flexIntense = d.v === '1'; },
+  flexPhaseOpen: () => { window.scrollTo(0, document.body.scrollHeight); return false; },
+  flexPhase: d => { S.flex.phase = d.v; save(); flash(d.v === 'facial' ? 'Phase 2 : grand écart facial. Le latéral reste entretenu.' : 'Phase 1 : grand écart latéral.'); },
+  flexMSel: d => { flexMSel = d.v; },
+  flexStart: () => {
+    unlockAudio();
+    const r = flexPlan();
+    S.flexCur = { steps: r.steps, idx: 0, mode: 'switch', endAt: Date.now() + SWITCH_SEC * 1000, paused: false, remain: 0, startedAt: Date.now(), minutes: r.minutes, intense: r.intense, phase: r.phase, feel: 'correct' };
+    flexShowHome = false;
+    flexIntense = null;
+    flexLastSec = null;
+    save();
+    keepAwake(true);
+    window.scrollTo(0, 0);
+  },
+  flexResume: () => { flexShowHome = false; keepAwake(true); },
+  flexHide: () => { flexShowHome = true; },
+  flexPause: () => {
+    const f = S.flexCur;
+    if (f.paused) { f.endAt = Date.now() + f.remain * 1000; f.paused = false; }
+    else { f.remain = Math.max(0, (f.endAt - Date.now()) / 1000); f.paused = true; }
+    save();
+  },
+  flexAdd: () => {
+    const f = S.flexCur;
+    if (f.paused) f.remain += 15; else f.endAt += 15000;
+    if (f.mode === 'hold') f.steps[f.idx].dur += 15;
+    save();
+  },
+  flexSkip: () => { const f = S.flexCur; f.paused = false; f.mode = 'hold'; flexAdvance(); },
+  flexJump: d => {
+    const f = S.flexCur;
+    f.idx = +d.i;
+    f.mode = 'switch';
+    f.paused = false;
+    f.endAt = Date.now() + SWITCH_SEC * 1000;
+    save();
+    window.scrollTo(0, 0);
+  },
+  flexEnd: () => {
+    sheet = { type: 'confirm', title: 'Finir la routine maintenant ?', text: 'Elle sera enregistrée avec le temps déjà fait.', yes: 'Finir', then: () => {
+      const f = S.flexCur;
+      f.mode = 'done';
+      f.doneAt = Date.now();
+      save();
+    } };
+  },
+  flexFeel: d => { S.flexCur.feel = d.v; save(); },
+  flexSave: () => {
+    const f = S.flexCur;
+    S.flex.logs.unshift({ date: f.startedAt, minutes: Math.max(1, Math.round(((f.doneAt || Date.now()) - f.startedAt) / 60000)), planned: f.minutes, phase: f.phase, intense: f.intense, feel: f.feel });
+    S.flexCur = null;
+    flexShowHome = false;
+    save();
+    keepAwake(!!S.current);
+    flash('Routine enregistrée. À demain !');
+  },
+  flexMeasure: () => { sheet = { type: 'flexMeasure', lg: '', ld: '', fa: '' }; },
+  flexMeasureSave: () => {
+    readFields();
+    const val = k => (String(sheet[k]).trim() === '' ? null : Math.max(0, Math.round(num(sheet[k]) * 10) / 10));
+    const m = { date: Date.now(), lg: val('lg'), ld: val('ld'), fa: val('fa') };
+    if (m.lg == null && m.ld == null && m.fa == null) { flash('Saisis au moins une mesure.'); return false; }
+    S.flex.measures.unshift(m);
+    sheet = null;
+    save();
+    const t = tightSideFrom(m);
+    flash(t ? 'Mesure enregistrée. Ton ' + SIDE_TXT[t].toLowerCase() + ' est plus raide : il aura un maintien en plus.' : 'Mesure enregistrée. Bravo !');
+  },
   runResume: () => { S.run.resumeDate = Date.now(); S.run.offset = 0; S.run.repeatWeek = null; save(); window.scrollTo(0, 0); },
   runPause: () => {
     sheet = { type: 'confirm', title: 'Mettre la course en pause ?', text: 'Tes sorties restent enregistrées. À la reprise, le plan repartira de la semaine 1.', yes: 'Mettre en pause', then: () => { S.run.resumeDate = null; S.run.offset = 0; save(); } };
@@ -1091,6 +1424,7 @@ app.addEventListener('change', e => {
 });
 
 setInterval(() => {
+  flexTick();
   const c = S.current;
   if (!c || view !== 'workout') return;
   const el = document.getElementById('elapsed');
@@ -1129,7 +1463,7 @@ setInterval(() => {
   if (t) t.textContent = mmss(left);
 }, 250);
 
-if (S.current) keepAwake(true);
+if (S.current || S.flexCur) keepAwake(true);
 render();
 
 if ('serviceWorker' in navigator) {

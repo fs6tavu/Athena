@@ -4,6 +4,7 @@ export const MUSCLES = {
   quadriceps: 'Quadriceps',
   ischios: 'Ischios',
   adducteurs: 'Adducteurs',
+  flechisseurs: 'Fléchisseurs de hanche',
   mollets: 'Mollets',
   abdos: 'Abdos',
   obliques: 'Obliques',
