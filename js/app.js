@@ -1,7 +1,7 @@
 import { EXERCISES, SESSIONS, PHASES, EQUIP, MUSCLES, VOLUME_GROUPS, SIDE, CARDIO } from './data.js';
 import * as store from './store.js';
 import {
-  planSession, estimate, shrinkToFit, nextSetLoad, nextSessionLoad, approachSets,
+  planSession, estimate, nextSetLoad, nextSessionLoad, approachSets,
   clampLoad, incFor, targetRir, e1rm, weeklySets, baseRest
 } from './engine.js';
 import { bodySvg } from './body.js';
@@ -1030,16 +1030,8 @@ function activate(key) {
   if (key) c.items.find(i => i.key === key).status = 'active';
 }
 
-function replanAfterExercise() {
-  const c = S.current;
-  const left = c.minutes * 60 - elapsed();
-  const notes = shrinkToFit(c.items, left + 120, false, S.settings);
-  if (notes.length) flash('Séance ajustée au temps restant : ' + notes.join(' · '));
-}
-
 function finishItem(it) {
   it.status = 'done';
-  replanAfterExercise();
   activate(nextTodoKey());
 }
 

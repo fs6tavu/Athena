@@ -1,4 +1,4 @@
-const CACHE = 'athena-v4';
+const CACHE = 'athena-v5';
 const FILES = [
   './',
   'index.html',
